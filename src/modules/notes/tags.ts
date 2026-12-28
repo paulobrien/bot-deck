@@ -78,9 +78,27 @@ const sameName = (a: string, b: string) => a.toLocaleLowerCase() === b.toLocaleL
 /** Every tag. Notes keep the ids of deleted ones, so that restoring a tag puts it back on them. */
 export class Tags {
   readonly #byId: Map<string, StoredTag>
+  readonly #children = new Map<string | null, Set<string>>()
 
   constructor(tags: StoredTag[]) {
     this.#byId = new Map(tags.map((tag) => [tag.id, tag]))
+    for (const tag of tags) this.#link(tag.data.parent, tag.id)
+  }
+
+  #link(parent: string | null, id: string) {
+    let ids = this.#children.get(parent)
+    if (!ids) {
+      ids = new Set()
+      this.#children.set(parent, ids)
+    }
+    ids.add(id)
+  }
+
+  #unlink(parent: string | null, id: string) {
+    const ids = this.#children.get(parent)
+    if (!ids) return
+    ids.delete(id)
+    if (ids.size === 0) this.#children.delete(parent)
   }
 
   get all(): StoredTag[] {
@@ -89,8 +107,12 @@ export class Tags {
   /** The same id, or null if there is no such tag now. */
   live = (id: string | null) => (id !== null && this.#byId.has(id) ? id : null)
 
-  child = (parent: string | null, name: string) =>
-    this.all.find((tag) => this.live(tag.data.parent) === parent && sameName(tag.data.name, name))
+  child = (parent: string | null, name: string) => {
+    for (const tag of this.#byId.values()) {
+      if (this.live(tag.data.parent) === parent && sameName(tag.data.name, name)) return tag
+    }
+    return undefined
+  }
 
   pathOf(id: string): string {
     const names: string[] = []
@@ -129,7 +151,7 @@ export class Tags {
   within(id: string): Set<string> {
     const ids = new Set([id])
     for (const at of ids) {
-      for (const tag of this.all) if (tag.data.parent === at) ids.add(tag.id)
+      for (const childId of this.#children.get(at) ?? []) ids.add(childId)
     }
     return ids
   }
@@ -154,6 +176,7 @@ export class Tags {
         parent: parent?.id ?? null,
       })
       this.#byId.set(found.id, found)
+      this.#link(found.data.parent, found.id)
     }
     return found!
   }
@@ -192,6 +215,10 @@ export class Tags {
       }
     }
     const after = draft.update(TAG, tag, tag.version, data)
+    if (tag.data.parent !== after.data.parent) {
+      this.#unlink(tag.data.parent, tag.id)
+      this.#link(after.data.parent, tag.id)
+    }
     this.#byId.set(tag.id, after)
     return after
   }
@@ -202,6 +229,7 @@ export class Tags {
     for (const id of ids) {
       const tag = this.#byId.get(id)!
       draft.trash(TAG, tag, tag.version)
+      this.#unlink(tag.data.parent, id)
       this.#byId.delete(id)
     }
     return ids.size

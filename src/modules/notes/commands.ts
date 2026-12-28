@@ -11,8 +11,10 @@ import {
   findExisting,
   findRecord,
   findRecords,
+  fromRow,
   listRecords,
-  matching,
+  wordTests,
+  type RecordRow,
 } from '../../worker/commands/store.js'
 import { readToday } from '../../worker/commands/settings.js'
 import { excerpt } from '../../worker/commands/text.js'
@@ -20,9 +22,11 @@ import { anyRecord } from '../../worker/modules.js'
 import { blocksOf, editBlocks } from './blocks.js'
 import { dailyId, fillIn, longDate } from './daily.js'
 import { readFile } from './files.js'
-import { MAX_TEXT, MAX_TITLE, MAX_TAGS_EACH } from './limits.js'
+import { MAX_DEPTH, MAX_TEXT, MAX_TITLE, MAX_TAGS_EACH } from './limits.js'
 import {
   checkParent,
+  compareTitles,
+  nameOf,
   NOTE_ROOM,
   NOTE,
   noteSchema,
@@ -101,11 +105,28 @@ const needWords = ({ title, text }: { title: string; text: string }) => {
     throw new CommandError('invalid_input', 'Give the note a title or some text.')
 }
 
-const SORTS = {
-  changed: (a: Page, b: Page) => b.updatedAt.localeCompare(a.updatedAt),
-  created: (a: Page, b: Page) => b.createdAt.localeCompare(a.createdAt),
-  title: (a: Page, b: Page) => a.title.localeCompare(b.title, undefined, { numeric: true }),
-}
+// `'' ||` strips TEXT affinity so SQLite searches the `notes_parent` expression index.
+const ARCHIVED_CTE = `WITH RECURSIVE archived_notes(id, depth, path) AS (
+  SELECT id, 0, char(31) || id || char(31)
+  FROM notes
+  WHERE deleted_at IS NULL AND data ->> 'archived' = 1
+  UNION ALL
+  SELECT child.id, archived_notes.depth + 1, archived_notes.path || child.id || char(31)
+  FROM archived_notes
+  CROSS JOIN notes AS child ON child.data ->> 'parent' = '' || archived_notes.id
+  WHERE child.deleted_at IS NULL
+    AND coalesce(child.data ->> 'archived', 0) = 0
+    AND archived_notes.depth < ${MAX_DEPTH}
+    AND instr(archived_notes.path, char(31) || child.id || char(31)) = 0
+)`
+
+const ORDER_BY = {
+  changed: 'notes.updated_at DESC, notes.seq DESC',
+  created: 'notes.created_at DESC, notes.seq DESC',
+  daily: 'notes.id DESC',
+} as const
+
+type Sort = 'changed' | 'created' | 'title'
 
 interface Wanted {
   limit: number
@@ -115,8 +136,11 @@ interface Wanted {
   archived?: boolean
   templates?: boolean
   daily?: boolean
-  sort?: keyof typeof SORTS
+  sort?: Sort
 }
+
+const bind = (statement: D1PreparedStatement, values: unknown[]) =>
+  values.length > 0 ? statement.bind(...values) : statement
 
 /** The start of each note that fits, and how many there are. */
 export async function readNotes(
@@ -134,31 +158,101 @@ export async function readNotes(
   tags: Tags,
 ) {
   const words = query?.toLowerCase().split(/\s+/).filter(Boolean) ?? []
-  const [pages, matches] = await Promise.all([
-    readPages(db, tags),
-    words.length > 0 ? matching(db, NOTE, words) : null,
-  ])
-  const within = tag === undefined ? null : tags.pathsOf([...tags.within(tags.need(tag).id)])
-  const found = pages
-    .filter(
-      (page) =>
-        page.archived === archived &&
-        (archived || templates === (page.template !== 'none')) &&
-        (!favourites || page.favourite) &&
-        (!daily || page.day !== null) &&
-        (!within || page.tags.some((path) => within.includes(path))) &&
-        (!matches || matches.has(page.id)),
+  const tagIds = tag === undefined ? null : [...tags.within(tags.need(tag).id)]
+
+  const conditions = [
+    'notes.deleted_at IS NULL',
+    archived
+      ? 'notes.id IN (SELECT id FROM archived_notes)'
+      : 'notes.id NOT IN (SELECT id FROM archived_notes)',
+  ]
+  const binds: unknown[] = []
+
+  if (!archived) {
+    conditions.push(
+      templates
+        ? `coalesce(notes.data ->> 'template', 'none') <> 'none'`
+        : `coalesce(notes.data ->> 'template', 'none') = 'none'`,
     )
-    // Newest first is the order they were read in, for those made in the same moment.
-    .sort(daily ? (a, b) => b.day!.localeCompare(a.day!) : SORTS[sort])
-  const records = await findRecords(
-    db,
-    NOTE,
-    found.slice(0, limit).map(({ id }) => id),
-  )
+  }
+  if (favourites) {
+    conditions.push(`coalesce(notes.data ->> 'favourite', 0) = 1`)
+  }
+  if (daily) {
+    conditions.push(
+      `notes.id GLOB 'daily-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' AND date(substr(notes.id, 7)) IS NOT NULL`,
+    )
+  }
+  if (tagIds !== null) {
+    const param = binds.push(JSON.stringify(tagIds))
+    conditions.push(
+      `EXISTS (SELECT 1 FROM json_each(coalesce(notes.data ->> 'tags', '[]')) AS tag WHERE tag.value IN (SELECT value FROM json_each(?${param})))`,
+    )
+  }
+  if (words.length > 0) {
+    const tests = wordTests(NOTE, words, binds.length + 1)
+    conditions.push(tests.sql)
+    binds.push(...tests.values)
+  }
+
+  const where = conditions.join(' AND ')
+  const liveCountStmt = db.prepare(`SELECT COUNT(*) AS total FROM notes WHERE deleted_at IS NULL`)
+
+  let noteCount: number
+  let found: number
+  let records: ReturnType<typeof fromRow<NoteData>>[]
+
+  if (!daily && sort === 'title') {
+    const [countResult, candidatesResult] = await db.batch([
+      liveCountStmt,
+      bind(
+        db.prepare(
+          `${ARCHIVED_CTE}
+           SELECT notes.id,
+             coalesce(notes.data ->> 'title', '') AS title,
+             CASE WHEN coalesce(notes.data ->> 'title', '') = '' THEN substr(notes.data ->> 'text', 1, 300) ELSE '' END AS text
+           FROM notes
+           WHERE ${where}
+           ORDER BY notes.seq DESC`,
+        ),
+        binds,
+      ),
+    ])
+    noteCount = (countResult!.results[0] as { total: number } | undefined)?.total ?? 0
+    const candidates = (
+      candidatesResult!.results as { id: string; title: string; text: string }[]
+    ).map((row) => ({
+      id: row.id,
+      title: nameOf({ title: row.title, text: row.text }).slice(0, 200),
+    }))
+    candidates.sort((a, b) => compareTitles(a.title, b.title))
+    found = candidates.length
+    const ids = candidates.slice(0, limit).map(({ id }) => id)
+    records = ids.length > 0 ? await findRecords(db, NOTE, ids) : []
+  } else {
+    const orderBy = daily ? ORDER_BY.daily : ORDER_BY[sort as 'changed' | 'created']
+    const [countResult, foundResult, rowsResult] = await db.batch([
+      liveCountStmt,
+      bind(db.prepare(`${ARCHIVED_CTE} SELECT COUNT(*) AS total FROM notes WHERE ${where}`), binds),
+      bind(
+        db.prepare(
+          `${ARCHIVED_CTE}
+           SELECT notes.* FROM notes
+           WHERE ${where}
+           ORDER BY ${orderBy}
+           LIMIT ?${binds.length + 1}`,
+        ),
+        [...binds, limit],
+      ),
+    ])
+    noteCount = (countResult!.results[0] as { total: number } | undefined)?.total ?? 0
+    found = (foundResult!.results[0] as { total: number } | undefined)?.total ?? 0
+    records = (rowsResult!.results as RecordRow[]).map((row) => fromRow(NOTE, row))
+  }
+
   return {
-    noteCount: pages.length,
-    found: found.length,
+    noteCount,
+    found,
     notes: records.map((record) => ({
       ...cutShort(toNote(record, tags)),
       ...(words.length > 0 && { match: excerpt(record.data, words) }),

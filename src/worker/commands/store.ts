@@ -89,7 +89,7 @@ interface Change {
   after: StoredRecord
 }
 
-interface Row {
+export interface RecordRow {
   id: string
   data: string
   version: number
@@ -100,7 +100,12 @@ interface Row {
   deleted_at: string | null
 }
 
-function fromRow<Data extends object>(type: RecordType<Data>, row: Row): StoredRecord<Data> {
+type Row = RecordRow
+
+export function fromRow<Data extends object>(
+  type: RecordType<Data>,
+  row: RecordRow,
+): StoredRecord<Data> {
   return {
     id: row.id,
     data: type.schema.parse(JSON.parse(row.data)),
@@ -200,7 +205,11 @@ const formsOf = (word: string) => {
 }
 
 /** SQL that is true for records with every word, and the values it binds from `first`. */
-function wordTests<Data extends object>(type: RecordType<Data>, words: string[], first: number) {
+export function wordTests<Data extends object>(
+  type: RecordType<Data>,
+  words: string[],
+  first: number,
+) {
   // instr has no wildcards to escape, and D1 limits the length of LIKE patterns.
   const ignored = (type.notSearched ?? [])
     .map((path) => `AND part.fullkey NOT GLOB '${path}*'`)

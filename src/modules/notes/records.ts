@@ -33,8 +33,10 @@ const noteData = z.object({
 })
 export type NoteData = z.infer<typeof noteData>
 
-const nameOf = ({ title, text }: Pick<NoteData, 'title' | 'text'>) =>
+export const nameOf = ({ title, text }: Pick<NoteData, 'title' | 'text'>) =>
   title || withoutMarks(text).trim().split('\n')[0] || 'Untitled'
+
+export const compareTitles = new Intl.Collator(undefined, { numeric: true }).compare
 
 export const NOTE_ROOM = { max: MAX_PAGES, message: `A deck holds up to ${MAX_PAGES} notes.` }
 
@@ -146,7 +148,7 @@ export async function readPages(db: D1Database, tags: Tags): Promise<Page[]> {
     .sort(
       (a, b) =>
         (a.place === b.place ? 0 : a.place - b.place) ||
-        a.page.title.localeCompare(b.page.title, undefined, { numeric: true }),
+        compareTitles(a.page.title, b.page.title),
     )
     .map(({ page }) => page)
 }

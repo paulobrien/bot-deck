@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import { blocksOf, editBlocks } from '../src/modules/notes/blocks.js'
+import { readNotes } from '../src/modules/notes/commands.js'
 import { fileName, readFile, writeFile } from '../src/modules/notes/files.js'
+import { MAX_DEPTH } from '../src/modules/notes/limits.js'
+import { readTags, Tags } from '../src/modules/notes/tags.js'
+import { Draft } from '../src/worker/commands/store.js'
 import { command, refused, testEnv } from './helpers.js'
 
 const run = async (name: string, input: object): Promise<any> => (await command(name, input)).json()
@@ -326,5 +330,193 @@ describe('files', () => {
     })
     expect(fileName('a/b: "c"?')).toBe('a b c.md')
     expect(fileName('..')).toBe('Note.md')
+  })
+})
+
+describe('listing and tag indexing', () => {
+  const actor = JSON.stringify({ name: 'owner', via: 'ui', client: null })
+  const insertNote = (
+    id: string,
+    data: object,
+    options: { createdAt?: string; updatedAt?: string; deletedAt?: string | null } = {},
+  ) => {
+    const createdAt = options.createdAt ?? '2026-01-01T00:00:00.000Z'
+    const updatedAt = options.updatedAt ?? createdAt
+    const deletedAt = options.deletedAt ?? null
+    return testEnv.DB.prepare(
+      `INSERT INTO notes (id, data, version, created_at, created_by, updated_at, updated_by, deleted_at)
+       VALUES (?1, ?2, 1, ?3, ?4, ?5, ?4, ?6)`,
+    )
+      .bind(id, JSON.stringify(data), createdAt, actor, updatedAt, deletedAt)
+      .run()
+  }
+
+  it('orders by changed, created, title (numeric + untitled), and daily with exact counts', async () => {
+    await insertNote('n-10', { title: 'Note 10', text: 'alpha' }, { createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-04T00:00:00.000Z' })
+    await insertNote('n-2', { title: 'Note 2', text: 'beta' }, { createdAt: '2026-01-03T00:00:00.000Z', updatedAt: '2026-01-02T00:00:00.000Z' })
+    await insertNote('n-u', { title: '', text: '**Note 1**\nsecond line' }, { createdAt: '2026-01-02T00:00:00.000Z', updatedAt: '2026-01-03T00:00:00.000Z' })
+    await insertNote('n-tpl', { title: 'Template', text: 't', template: 'template' }, { createdAt: '2026-01-05T00:00:00.000Z' })
+    await insertNote('daily-2026-06-01', { title: 'June 1', text: 'day one' }, { createdAt: '2026-01-01T00:00:00.000Z' })
+    await insertNote('daily-2026-06-10', { title: 'June 10', text: 'day ten' }, { createdAt: '2026-01-01T00:00:00.000Z' })
+    await insertNote('daily-2026-13-01', { title: 'Bad month', text: 'invalid' }, { createdAt: '2026-01-01T00:00:00.000Z' })
+    await insertNote('daily-2026-00-10', { title: 'Zero month', text: 'invalid' }, { createdAt: '2026-01-01T00:00:00.000Z' })
+
+    const byChanged = await run('notes_list', { limit: 2, sort: 'changed' })
+    expect(byChanged.noteCount).toBe(8)
+    expect(byChanged.found).toBe(7)
+    expect(byChanged.notes.map((n: any) => n.id)).toEqual(['n-10', 'n-u'])
+
+    const byCreated = await run('notes_list', { limit: 2, sort: 'created' })
+    expect(byCreated.found).toBe(7)
+    expect(byCreated.notes.map((n: any) => n.id)).toEqual(['n-2', 'n-u'])
+
+    const byTitle = await run('notes_list', { sort: 'title' })
+    expect(byTitle.found).toBe(7)
+    expect(byTitle.notes.map((n: any) => n.id)).toEqual([
+      'daily-2026-13-01',
+      'daily-2026-06-01',
+      'daily-2026-06-10',
+      'n-u',
+      'n-2',
+      'n-10',
+      'daily-2026-00-10',
+    ])
+
+    const onlyTemplates = await run('notes_list', { templates: true })
+    expect(onlyTemplates.found).toBe(1)
+    expect(onlyTemplates.notes.map((n: any) => n.id)).toEqual(['n-tpl'])
+
+    const onlyDaily = await run('notes_list', { daily: true, sort: 'title' })
+    expect(onlyDaily.found).toBe(2)
+    expect(onlyDaily.notes.map((n: any) => n.id)).toEqual(['daily-2026-06-10', 'daily-2026-06-01'])
+
+    const searched = await run('notes_list', { query: 'alpha' })
+    expect(searched.found).toBe(1)
+    expect(searched.notes[0]).toMatchObject({ id: 'n-10', match: expect.stringContaining('alpha') })
+  })
+
+  it('computes inherited archive status up to MAX_DEPTH, handles cycles, and ignores trashed parents', async () => {
+    // Chain of depth MAX_DEPTH + 1 below an archived root:
+    // depth 0..MAX_DEPTH are archived; depth MAX_DEPTH + 1 is outside the bound.
+    await insertNote('arch-0', { title: 'Root', text: 'r', archived: true })
+    for (let depth = 1; depth <= MAX_DEPTH + 1; depth++) {
+      await insertNote(`arch-${depth}`, { title: `D${depth}`, text: 'x', parent: `arch-${depth - 1}` })
+    }
+    // Cycle between an archived node and a child must not loop forever.
+    await insertNote('cyc-a', { title: 'CycA', text: 'x', parent: 'cyc-b', archived: true })
+    await insertNote('cyc-b', { title: 'CycB', text: 'x', parent: 'cyc-a' })
+    // Live child of a trashed archived parent is NOT archived.
+    await insertNote('trashed-parent', { title: 'Gone', text: 'x', archived: true }, { deletedAt: '2026-01-02T00:00:00.000Z' })
+    await insertNote('orphan-child', { title: 'Orphan', text: 'x', parent: 'trashed-parent' })
+    // Archived template appears when archived: true regardless of templates flag.
+    await insertNote('arch-tpl', { title: 'OldTpl', text: 'x', archived: true, template: 'template' })
+
+    const archived = await run('notes_list', { archived: true, limit: 50 })
+    const archivedIds = new Set(archived.notes.map((n: any) => n.id))
+    for (let depth = 0; depth <= MAX_DEPTH; depth++) expect(archivedIds.has(`arch-${depth}`)).toBe(true)
+    expect(archivedIds.has(`arch-${MAX_DEPTH + 1}`)).toBe(false)
+    expect(archivedIds.has('cyc-a')).toBe(true)
+    expect(archivedIds.has('cyc-b')).toBe(true)
+    expect(archivedIds.has('arch-tpl')).toBe(true)
+    expect(archivedIds.has('orphan-child')).toBe(false)
+
+    const live = await run('notes_list', { archived: false, limit: 50 })
+    const liveIds = new Set(live.notes.map((n: any) => n.id))
+    expect(liveIds.has(`arch-${MAX_DEPTH + 1}`)).toBe(true)
+    expect(liveIds.has('orphan-child')).toBe(true)
+    expect(liveIds.has('arch-0')).toBe(false)
+    expect(liveIds.has('arch-1')).toBe(false)
+    expect(liveIds.has('cyc-b')).toBe(false)
+  })
+
+  it('rejects unknown tags and does not query note_orders during readNotes', async () => {
+    await add({ title: 'Tagged', tags: ['work/clients'] })
+    await refused('notes_list', { tag: 'missing' }, 404, /no tag/)
+
+    const queries: string[] = []
+    const db = new Proxy(testEnv.DB, {
+      get(target: any, key) {
+        if (key === 'prepare') {
+          return (sql: string) => {
+            queries.push(sql)
+            return target.prepare(sql)
+          }
+        }
+        return target[key].bind(target)
+      },
+    }) as D1Database
+    const tags = await readTags(testEnv.DB)
+    const result = await readNotes(db, { limit: 20, tag: 'work' }, tags)
+    expect(result.found).toBe(1)
+    expect(queries.some((sql) => sql.includes('note_orders'))).toBe(false)
+  })
+
+  it('keeps Tags.within consistent across ensure, edit, and remove', () => {
+    const tags = new Tags([])
+    const draft = new Draft(
+      { subject: 'owner-id', name: 'owner', via: 'ui', client: null },
+      '2026-01-01T00:00:00.000Z',
+    )
+    const root = tags.ensure(draft, 'work')
+    const sub = tags.ensure(draft, 'work/clients')
+    const leaf = tags.ensure(draft, 'work/clients/acme')
+    const other = tags.ensure(draft, 'personal')
+
+    expect(tags.within(root.id)).toEqual(new Set([root.id, sub.id, leaf.id]))
+    expect(tags.within(other.id)).toEqual(new Set([other.id]))
+
+    // Move work/clients under personal
+    tags.edit(draft, 'work/clients', 'personal/clients')
+    expect(tags.within(root.id)).toEqual(new Set([root.id]))
+    expect(tags.within(other.id)).toEqual(new Set([other.id, sub.id, leaf.id]))
+
+    // Remove personal/clients (and acme inside it)
+    const removed = tags.remove(draft, 'personal/clients')
+    expect(removed).toBe(2)
+    expect(tags.within(other.id)).toEqual(new Set([other.id]))
+    expect(tags.find('personal/clients/acme')).toBeUndefined()
+  })
+
+  it('uses partial SQLite indexes for notes listing and archived traversal', async () => {
+    const planFor = async (sql: string) => {
+      const { results } = await testEnv.DB.prepare(`EXPLAIN QUERY PLAN ${sql}`).all<{
+        detail: string
+      }>()
+      return results.map((r) => r.detail).join('\n')
+    }
+    const updatedPlan = await planFor(
+      `SELECT * FROM notes WHERE deleted_at IS NULL ORDER BY updated_at DESC, seq DESC LIMIT 20`,
+    )
+    expect(updatedPlan).toContain('notes_live_updated')
+
+    const createdPlan = await planFor(
+      `SELECT * FROM notes WHERE deleted_at IS NULL ORDER BY created_at DESC, seq DESC LIMIT 20`,
+    )
+    expect(createdPlan).toContain('notes_live_created')
+
+    const archivedPlan = await planFor(
+      `WITH RECURSIVE archived_notes(id, depth, path) AS (
+        SELECT id, 0, char(31) || id || char(31)
+        FROM notes
+        WHERE deleted_at IS NULL AND data ->> 'archived' = 1
+        UNION ALL
+        SELECT child.id, archived_notes.depth + 1, archived_notes.path || child.id || char(31)
+        FROM archived_notes
+        CROSS JOIN notes AS child ON child.data ->> 'parent' = '' || archived_notes.id
+        WHERE child.deleted_at IS NULL
+          AND coalesce(child.data ->> 'archived', 0) = 0
+          AND archived_notes.depth < ${MAX_DEPTH}
+          AND instr(archived_notes.path, char(31) || child.id || char(31)) = 0
+      )
+      SELECT notes.* FROM notes
+      WHERE notes.deleted_at IS NULL
+        AND notes.id NOT IN (SELECT id FROM archived_notes)
+        AND coalesce(notes.data ->> 'template', 'none') = 'none'
+      ORDER BY notes.updated_at DESC, notes.seq DESC
+      LIMIT 20`,
+    )
+    expect(archivedPlan).toContain('notes_live_archived')
+    expect(archivedPlan).toContain('SEARCH child USING INDEX notes_parent')
+    expect(archivedPlan).toContain('notes_live_updated')
   })
 })
