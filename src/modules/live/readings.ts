@@ -22,6 +22,7 @@ const MAX_POINTS = 200
 /** How long recorded values are kept. Charts say so. */
 export const KEPT_DAYS = 90
 const RECORDED_EACH_RUN = 5
+const REFRESH_CONCURRENCY = 3
 const RUN_EVERY = 10 * MINUTE
 /** What one run reads before it leaves the rest for the next, as the free plan allows 10 ms. */
 const BYTES_EACH_RUN = 200_000
@@ -131,7 +132,12 @@ const SAME_SECRETS = `EXISTS (SELECT 1 FROM live_secrets
   WHERE record_id = ?2 AND address = ?5 AND sign_in = ?6 AND paths = ?7)`
 
 /** Asks the service again if the last reply is old enough. A failure keeps the reply from before. */
-async function refresh(db: D1Database, reading: Reading, now: string): Promise<Reading> {
+async function refresh(
+  db: D1Database,
+  reading: Reading,
+  now: string,
+  today?: string,
+): Promise<Reading> {
   if (dueAt(reading) - SLACK > Date.parse(now)) return reading
   // The owner may have changed the connection since it was read, and then the old one is not asked.
   // Whoever changes this row first asks. Others use what is there, so a service is asked once.
@@ -156,7 +162,7 @@ async function refresh(db: D1Database, reading: Reading, now: string): Promise<R
   const before = reading.reply ?? { body: null, read_at: null }
   let reply: Reply
   try {
-    const body = await reading.ask(await readToday(db, now))
+    const body = await reading.ask(today ?? (await readToday(db, now)))
     reply = { body, read_at: now, checked_at: now, error: null }
   } catch (error) {
     // Only messages written by the deck are kept, because others could contain the address.
@@ -406,6 +412,24 @@ function startingAt<T>(list: T[], at: number): T[] {
   return [...list.slice(first), ...list.slice(0, first)]
 }
 
+/** Runs async work over items with at most `limit` in flight, preserving input order. */
+async function mapLimit<T, R>(
+  items: readonly T[],
+  limit: number,
+  run: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  let next = 0
+  const workers = Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++
+      results[index] = await run(items[index]!, index)
+    }
+  })
+  await Promise.all(workers)
+  return results
+}
+
 /**
  * Records what each chart of recorded values asks for. Charts that are deleted, or on a dashboard
  * that is, stop being recorded.
@@ -423,6 +447,7 @@ export async function recordSamples(db: D1Database, now: string): Promise<void> 
        ORDER BY reading, path LIMIT 200`,
     )
     .all<{ reading: string; path: string }>()
+  if (results.length === 0) return
   let size = 0
   let searched = 0
   const all = [...Map.groupBy(results, ({ reading }) => reading)]
@@ -431,11 +456,26 @@ export async function recordSamples(db: D1Database, now: string): Promise<void> 
   const run = Math.floor(Date.parse(now) / RUN_EVERY)
   const turn = run * RECORDED_EACH_RUN
   const wanted = startingAt(all, turn + Math.floor(turn / (all.length || 1)))
-  for (const [id, group] of wanted.slice(0, RECORDED_EACH_RUN)) {
+  const candidates = wanted.slice(0, RECORDED_EACH_RUN)
+  const [today, resolved] = await Promise.all([
+    readToday(db, now),
+    Promise.all(
+      candidates.map(async ([id, group]) => ({
+        id,
+        group,
+        found: await findReading(db, id).catch(() => null),
+      })),
+    ),
+  ])
+  const refreshed = await mapLimit(resolved, REFRESH_CONCURRENCY, async (entry) => {
+    if (!entry.found) return { ...entry, reply: null }
+    const { reply } = await refresh(db, entry.found, now, today)
+    return { ...entry, reply }
+  })
+  const writes: D1PreparedStatement[] = []
+  for (const { id, group, found, reply } of refreshed) {
     if (size > BYTES_EACH_RUN) break
-    const found = await findReading(db, id).catch(() => null)
     if (!found) continue
-    const { reply } = await refresh(db, found, now)
     if (!reply?.body || reply.error !== null) {
       size += BYTES_OF_FAILURE
       continue
@@ -450,20 +490,18 @@ export async function recordSamples(db: D1Database, now: string): Promise<void> 
       const value = toSample(pick(body, path))
       return value === null ? [] : [{ path, value }]
     })
-    if (samples.length === 0) continue
-    await db.batch(
-      samples.map(({ path, value }) =>
+    for (const { path, value } of samples) {
+      writes.push(
         db
           .prepare(
             `INSERT OR IGNORE INTO live_samples (reading_id, path, at, record_id, value)
              VALUES (?1, ?2, ?3, ?4, ?5)`,
           )
           .bind(id, path, reply.read_at, found.source, value),
-      ),
-    )
+      )
+    }
   }
-  if (results.length > 0) {
-    const oldest = new Date(Date.parse(now) - KEPT_DAYS * DAY).toISOString()
-    await db.prepare('DELETE FROM live_samples WHERE at < ?1').bind(oldest).run()
-  }
+  const oldest = new Date(Date.parse(now) - KEPT_DAYS * DAY).toISOString()
+  writes.push(db.prepare('DELETE FROM live_samples WHERE at < ?1').bind(oldest))
+  await db.batch(writes)
 }

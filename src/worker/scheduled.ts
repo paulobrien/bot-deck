@@ -11,8 +11,13 @@ export async function runScheduled(env: DeckEnv): Promise<void> {
     byOwner: false,
   }
   const off = new Set<string>((await readSettings(env.DB)).modulesOff)
-  for (const { name, scheduled } of modules) {
-    if (off.has(name)) continue
-    await scheduled?.(context).catch((error) => console.error(`${name} failed on schedule`, error))
-  }
+  const enabled = modules.filter(({ name, scheduled }) => scheduled && !off.has(name))
+  const settled = await Promise.allSettled(
+    enabled.map(({ scheduled }) => Promise.resolve().then(() => scheduled!(context))),
+  )
+  settled.forEach((result, index) => {
+    if (result.status === 'rejected') {
+      console.error(`${enabled[index]!.name} failed on schedule`, result.reason)
+    }
+  })
 }
