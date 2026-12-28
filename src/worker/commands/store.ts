@@ -1,6 +1,13 @@
 import { z } from 'zod'
 import type { Actor } from './define.js'
 import { CommandError } from './errors.js'
+import {
+  formsOf,
+  isSearchableType,
+  querySearchIndex,
+  writeSearchIndex,
+  type SearchHit,
+} from './search-index.js'
 
 export const actorSchema = z.object({
   name: z.string(),
@@ -155,24 +162,30 @@ export async function findRecords<Data extends object>(
   })
 }
 
-/** Live records whose text contains every word, most recently changed first. */
-export async function searchRecords<Data extends object>(
+/** Fetches matched records across multiple types in a single D1 batch. */
+export async function fetchByKeys(
   db: D1Database,
-  type: RecordType<Data>,
-  words: string[],
-  limit: number,
-): Promise<StoredRecord<Data>[]> {
-  const tests = wordTests(type, words, 2)
-  const { results } = await db
-    .prepare(
-      `SELECT * FROM ${type.table}
-       WHERE deleted_at IS NULL ${type.visible ? `AND ${type.visible}` : ''}
-         AND ${tests.sql}
-       ORDER BY updated_at DESC LIMIT ?1`,
-    )
-    .bind(limit, ...tests.values)
-    .all<Row>()
-  return results.map((row) => fromRow(type, row))
+  byName: ReadonlyMap<string, RecordType>,
+  hits: readonly SearchHit[],
+): Promise<Map<string, StoredRecord>> {
+  if (hits.length === 0) return new Map()
+  const groups = [...Map.groupBy(hits, ({ record_type }) => record_type)]
+  const batches = await db.batch<Row>(
+    groups.map(([name, group]) => {
+      const type = byName.get(name)!
+      return db
+        .prepare(`SELECT * FROM ${type.table} WHERE id IN (SELECT value FROM json_each(?1))`)
+        .bind(JSON.stringify(group.map(({ record_id }) => record_id)))
+    }),
+  )
+  const found = new Map<string, StoredRecord>()
+  groups.forEach(([name], index) => {
+    const type = byName.get(name)!
+    for (const row of batches[index]!.results) {
+      found.set(`${name}:${row.id}`, fromRow(type, row))
+    }
+  })
+  return found
 }
 
 /** The ids of live records whose text contains every word. */
@@ -181,22 +194,16 @@ export async function matching<Data extends object>(
   type: RecordType<Data>,
   words: string[],
 ): Promise<Set<string>> {
+  if (isSearchableType(type)) {
+    const hits = await querySearchIndex(db, { types: [type.name], words })
+    return new Set(hits.map(({ record_id }) => record_id))
+  }
   const tests = wordTests(type, words, 1)
   const { results } = await db
     .prepare(`SELECT id FROM ${type.table} WHERE deleted_at IS NULL AND ${tests.sql}`)
     .bind(...tests.values)
     .all<{ id: string }>()
   return new Set(results.map(({ id }) => id))
-}
-
-/**
- * SQLite's `lower` leaves letters such as É as they are, so these also find a word that starts with
- * one, or is all capitals.
- */
-const formsOf = (word: string) => {
-  const lower = (text: string) => text.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
-  const [first = '', ...rest] = word
-  return [...new Set([word, lower(first.toUpperCase() + rest.join('')), lower(word.toUpperCase())])]
 }
 
 /** SQL that is true for records with every word, and the values it binds from `first`. */
@@ -481,15 +488,19 @@ export class Draft {
           activity.undoes ?? null,
           joined?.started_at ?? (sitting ? this.now : null),
         ),
-      ...this.#changes.flatMap((change) => [
-        writeHistory(
-          db,
-          activityId,
-          change,
-          joined ? joined.before : change.before && snapshot(change.before),
-        ),
-        writeRecord(db, change),
-      ]),
+      ...this.#changes.flatMap((change) => {
+        const indexStatement = writeSearchIndex(db, change.type, change.after)
+        return [
+          writeHistory(
+            db,
+            activityId,
+            change,
+            joined ? joined.before : change.before && snapshot(change.before),
+          ),
+          writeRecord(db, change),
+          ...(indexStatement ? [indexStatement] : []),
+        ]
+      }),
       ...(joined
         ? [
             db.prepare('DELETE FROM changes WHERE activity_id = ?1').bind(joined.id),

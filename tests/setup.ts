@@ -22,4 +22,8 @@ beforeEach(async () => {
   await testEnv.DB.exec(
     `UPDATE dashboards SET version = 1, data = '{"name":"Home"}', deleted_at = NULL`,
   )
+  await testEnv.DB.exec('DELETE FROM search_index')
+  await testEnv.DB.exec(
+    `INSERT INTO search_index (record_type, record_id, updated_at, text, container_id) SELECT 'dashboard', id, updated_at, 'home', NULL FROM dashboards WHERE id = 'home'`,
+  )
 })

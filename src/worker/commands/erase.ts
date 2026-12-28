@@ -92,13 +92,19 @@ export const trashErase = definePageOnly({
   },
 })
 
-/** Deletes the records whose `column` is in the list, history first because it is found by them. */
+/** Deletes the records whose `column` is in the list, history and search index first because they are found by them. */
 function erase(db: D1Database, name: string, table: string, column: string, list: string) {
   const chosen = `${column} IN (SELECT value FROM json_each(?1))`
   return [
     db
       .prepare(
         `DELETE FROM changes WHERE record_type = ?2
+         AND record_id IN (SELECT id FROM ${table} WHERE ${chosen})`,
+      )
+      .bind(list, name),
+    db
+      .prepare(
+        `DELETE FROM search_index WHERE record_type = ?2
          AND record_id IN (SELECT id FROM ${table} WHERE ${chosen})`,
       )
       .bind(list, name),

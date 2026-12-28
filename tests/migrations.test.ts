@@ -5,7 +5,7 @@ import { command, testEnv } from './helpers.js'
 it('keeps the notes and activity a Release 0 deck already has', async () => {
   const { DB: db, TEST_MIGRATIONS: migrations } = testEnv
   await db.exec(
-    'DROP TABLE comments; DROP TABLE changes; DROP TABLE activity; DROP TABLE notes; DROP TABLE note_tags; DROP TABLE note_orders; DROP TABLE settings; DROP TABLE widgets; DROP TABLE dashboards; DROP TABLE themes; DROP TABLE tasks; DROP TABLE task_columns; DROP TABLE task_categories; DROP TABLE habits; DROP TABLE habit_check_ins; DROP TABLE tracked_items; DROP TABLE images; DROP TABLE calendar_events; DROP TABLE calendar_feeds; DROP TABLE calendar_sources; DROP TABLE live_sources; DROP TABLE live_secrets; DROP TABLE live_replies; DROP TABLE live_samples; DROP TABLE agent_email; DROP TABLE d1_migrations;',
+    'DROP TABLE search_index_fts; DROP TABLE search_index; DROP TABLE comments; DROP TABLE changes; DROP TABLE activity; DROP TABLE notes; DROP TABLE note_tags; DROP TABLE note_orders; DROP TABLE settings; DROP TABLE widgets; DROP TABLE dashboards; DROP TABLE themes; DROP TABLE tasks; DROP TABLE task_columns; DROP TABLE task_categories; DROP TABLE habits; DROP TABLE habit_check_ins; DROP TABLE tracked_items; DROP TABLE images; DROP TABLE calendar_events; DROP TABLE calendar_feeds; DROP TABLE calendar_sources; DROP TABLE live_sources; DROP TABLE live_secrets; DROP TABLE live_replies; DROP TABLE live_samples; DROP TABLE agent_email; DROP TABLE d1_migrations;',
   )
   await applyD1Migrations(db, migrations.slice(0, 1))
 
@@ -24,6 +24,11 @@ it('keeps the notes and activity a Release 0 deck already has', async () => {
     await add(`log-${n}`, 'activity', log, at)
   }
   await applyD1Migrations(db, migrations)
+
+  // Backfilled live notes are immediately searchable after upgrading.
+  expect(await (await command('search', { query: 'Note 2' })).json()).toMatchObject({
+    results: [{ type: 'note', id: 'note-2', title: 'Note 2' }],
+  })
 
   const by = { name: 'owner', via: 'mcp', client: 'agent 1' }
   expect(await (await command('notes_list', {})).json()).toMatchObject({

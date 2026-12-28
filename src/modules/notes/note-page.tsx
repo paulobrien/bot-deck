@@ -448,6 +448,7 @@ function LinksHere({ id, pages }: { id: string; pages: Page[] }) {
   const { data } = useCommand<{ results: { type: string; id: string }[] }>('search', {
     query: addressOf(id),
     limit: 20,
+    types: ['note'],
   })
   const mentions = pages.filter((page) =>
     data?.results.some(
